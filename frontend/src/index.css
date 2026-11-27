@@ -1,1 +1,29 @@
 @import "tailwindcss";
+
+@theme {
+  --color-primary: #087C70;
+  --color-primary-dark: #065F55;
+  --color-primary-light: #E1F3EB;
+  --color-background: #F4F8F6;
+  --color-heading: #153E37;
+  --color-muted: #60736D;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: #F4F8F6;
+  color: #153E37;
+}
+
+button {
+  cursor: pointer;
+  transition: background-color 0.2s;
+}
+
+button:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
+  outline: 3px solid #087C70;
+  outline-offset: 4px;
+}

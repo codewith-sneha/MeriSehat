@@ -5,7 +5,10 @@ from datetime import datetime, timezone
 
 from fastapi import HTTPException
 from app.database import get_db
-
+from app.services.llm_service import (
+    extract_intake_fields,
+    build_clinical_summary,
+)
 
 FIELDS = [
     "chief_complaint",
@@ -159,23 +162,43 @@ def start_session(language, consent):
 
 
 def generate_summary(language, collected_data):
+    ai_result = build_clinical_summary(language, collected_data)
 
+    if ai_result and isinstance(ai_result.get("clinical_fields"), dict):
+        patient_summary = ai_result.get("patient_summary") or ". ".join(
+            f"{LABELS[language][i]}: {collected_data.get(f) or '—'}"
+            for i, f in enumerate(FIELDS)
+        )
+        clinical_fields = {
+            field: ai_result["clinical_fields"].get(field) or collected_data.get(field)
+            for field in FIELDS
+        }
+        clinical_summary = {
+            **clinical_fields,
+            "triage_level": ai_result.get("triage_level", "routine"),
+            "red_flags": ai_result.get("red_flags", []),
+            "verification_status": "pending",
+        }
+        return patient_summary, clinical_summary
+
+    # Fallback if GROQ_API_KEY is unset or API fails
     patient_summary = ". ".join(
         f"{LABELS[language][index]}: "
         f"{collected_data.get(field) or '—'}"
         for index, field in enumerate(FIELDS)
     )
-
     clinical_summary = {
         **collected_data,
+        "triage_level": "routine",
+        "red_flags": [],
         "verification_status": "pending",
     }
-
     return patient_summary, clinical_summary
+
+INVALID_PLACEHOLDERS = {"null", "none", "n/a", "na", "unknown", "not mentioned", ""}
 
 
 def submit_response(session_id, response):
-
     response = response.strip()
 
     if not response:
@@ -196,19 +219,52 @@ def submit_response(session_id, response):
 
         index = session["question_index"]
         collected_data = session["collected_data"]
+        current_field = FIELDS[index]
 
-        collected_data[FIELDS[index]] = response
+        ai_extract = extract_intake_fields(
+            session["language"],
+            current_field,
+            collected_data,
+            response,
+        )
 
-        index += 1
+        # 1. If LLM explicitly flagged the answer as vague/off-topic, re-ask without advancing
+        if ai_extract and ai_extract.get("requires_clarification"):
+            session["requires_clarification"] = True
+            reask = (ai_extract.get("next_question") or "").strip()
+            session["next_question"] = reask or QUESTIONS[session["language"]][index]
+            return session
+
+        # 2. Safely merge only genuinely extracted fields
+        extracted = (ai_extract or {}).get("extracted") or {}
+        for field in FIELDS:
+            value = extracted.get(field)
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if cleaned.lower() not in INVALID_PLACEHOLDERS:
+                    collected_data[field] = cleaned
+
+        # 3. Only fall back to raw text if Groq is offline; otherwise re-ask if current_field wasn't answered
+        if ai_extract is None:
+            collected_data[current_field] = response
+        elif not collected_data.get(current_field):
+            session["requires_clarification"] = True
+            reask = (ai_extract.get("next_question") or "").strip()
+            session["next_question"] = reask or QUESTIONS[session["language"]][index]
+            return session
+
+        # 4. Advance to the next genuinely missing field
+        next_index = next(
+            (i for i, f in enumerate(FIELDS) if not collected_data.get(f)),
+            len(FIELDS),
+        )
 
         status = "in_progress"
         patient_summary = None
         clinical_summary = None
 
-        if index >= len(FIELDS):
-
+        if next_index >= len(FIELDS):
             status = "awaiting_confirmation"
-
             patient_summary, clinical_summary = generate_summary(
                 session["language"],
                 collected_data,
@@ -226,25 +282,31 @@ def submit_response(session_id, response):
             WHERE session_id = ?
             """,
             (
-                index,
-                json.dumps(
-                    collected_data,
-                    ensure_ascii=False,
-                ),
+                next_index,
+                json.dumps(collected_data, ensure_ascii=False),
                 status,
                 patient_summary,
-                json.dumps(
-                    clinical_summary,
-                    ensure_ascii=False,
-                ) if clinical_summary else None,
+                json.dumps(clinical_summary, ensure_ascii=False)
+                if clinical_summary
+                else None,
                 now(),
                 session_id,
             ),
         )
 
-        return fetch_session(db, session_id)
+        updated_session = fetch_session(db, session_id)
 
+        # Use the LLM's adaptive question when still in progress
+        if (
+            status == "in_progress"
+            and ai_extract
+            and isinstance(ai_extract.get("next_question"), str)
+            and ai_extract["next_question"].strip()
+        ):
+            updated_session["next_question"] = ai_extract["next_question"].strip()
 
+        return updated_session
+    
 def confirm_summary(session_id, confirmed):
 
     if not confirmed:

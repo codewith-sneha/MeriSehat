@@ -1,0 +1,5 @@
+.env
+.env.bak
+merisehat.db
+__pycache__/
+venv/

@@ -28,55 +28,49 @@ export default function PatientIntake() {
   const { language, t } = useContext(LanguageContext);
   const { speak, stop } = useSpeech();
 
-  const {
-    status,
-    currentQuestion,
-    patientSummary,
-    loading,
-    error,
-    startIntake,
-    submitResponse,
-    confirmSummary,
-    resetIntake,
-    clearError,
-  } = useIntake();
+ const {
+  status,
+  currentQuestion,
+  patientSummary,
+  collectedData,
+  loading,
+  error,
+  startIntake,
+  submitResponse,
+  confirmSummary,
+  correctSummary,
+  resetIntake,
+  clearError,
+} = useIntake();
 
   const [notice, setNotice] = useState("");
 
-  // Start patient intake after consent
-  async function handleStart() {
-    const result = await startIntake(language);
+ async function handleStart() {
+  const result = await startIntake(language);
 
-    if (result?.next_question) {
-      speak(result.next_question, t.locale);
-    }
+  if (result?.next_question) {
+    speak(result.next_question, t.locale);
+  }
+}
+
+async function handleResponse(response) {
+  setNotice("");
+
+  const result = await submitResponse(response);
+
+  if (!result) return null;
+
+  if (result.status === "awaiting_confirmation") {
+    speak(
+      `${result.patient_summary} ${t.confirm}`,
+      t.locale
+    );
+  } else if (result.next_question) {
+    speak(result.next_question, t.locale);
   }
 
-  // Submit patient's dictated response
-  async function handleResponse(response) {
-    stop();
-    setNotice("");
-
-    const result = await submitResponse(response);
-
-    if (!result) return null;
-
-    // Read summary when all information is collected
-    if (result.status === "awaiting_confirmation") {
-      speak(
-        `${result.patient_summary} ${t.confirm}`,
-        t.locale
-      );
-    }
-
-    // Otherwise, read the next question
-    else if (result.next_question) {
-      speak(result.next_question, t.locale);
-    }
-
-    return result;
-  }
-
+  return result;
+}
   // Confirm patient summary
   async function handleConfirm() {
     stop();
@@ -93,16 +87,21 @@ export default function PatientIntake() {
     }
   }
 
-  // Voice correction placeholder
-  function handleCorrection() {
-    const message =
-      language === "hi"
-        ? "जानकारी बदलने की सुविधा अभी उपलब्ध नहीं है।"
-        : "Voice correction is not available yet.";
+  async function handleCorrection(field, correction) {
+  stop();
+  setNotice("");
 
-    setNotice(message);
-    speak(message, t.locale);
-  }
+  const result = await correctSummary(field, correction);
+
+  if (!result) return null;
+
+  speak(
+    `${result.patient_summary} ${t.confirm}`,
+    t.locale
+  );
+
+  return result;
+}
 
   // Return to language selection
   function goHome() {
@@ -115,7 +114,7 @@ export default function PatientIntake() {
     <div className="min-h-dvh bg-background text-heading">
 
       {/* Header */}
-      <header className="max-w-2xl mx-auto px-6 py-5 flex items-center justify-between">
+      <header className="max-w-2xl mx-auto px-6 py-3 flex items-center justify-between">
 
         <button
           type="button"
@@ -137,7 +136,7 @@ export default function PatientIntake() {
       </header>
 
       {/* Main content */}
-      <main className="px-6 py-10">
+      <main className="px-4 py-4">
 
         {/* Error handling */}
         {error && (
@@ -205,10 +204,11 @@ export default function PatientIntake() {
         {/* Step 3: Patient summary confirmation */}
         {status === "awaiting_confirmation" && (
           <SummaryConfirmation
-            summary={patientSummary}
-            onConfirm={handleConfirm}
-            onCorrect={handleCorrection}
-            loading={loading}
+             summary={patientSummary}
+    collectedData={collectedData}
+    onConfirm={handleConfirm}
+    onCorrect={handleCorrection}
+    loading={loading}
           />
         )}
 

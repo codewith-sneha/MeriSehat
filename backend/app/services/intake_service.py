@@ -1,0 +1,339 @@
+
+import json
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import HTTPException
+from app.database import get_db
+
+
+FIELDS = [
+    "chief_complaint",
+    "duration",
+    "medications",
+    "allergies",
+    "medical_history",
+]
+
+QUESTIONS = {
+    "hi": [
+        "आज आपको क्या परेशानी हो रही है?",
+        "यह परेशानी कब से है?",
+        "क्या आपने कोई दवा ली है?",
+        "क्या आपको किसी दवा से एलर्जी है?",
+        "क्या आपको पहले से कोई बीमारी है?",
+    ],
+    "en": [
+        "What health problems are you experiencing today?",
+        "How long have you had these symptoms?",
+        "Have you taken any medication?",
+        "Do you have any medication allergies?",
+        "Do you have any existing medical conditions?",
+    ],
+}
+
+LABELS = {
+    "hi": [
+        "परेशानी",
+        "कब से",
+        "दवाइयाँ",
+        "एलर्जी",
+        "पुरानी बीमारी",
+    ],
+    "en": [
+        "Health concern",
+        "Duration",
+        "Medications",
+        "Allergies",
+        "Medical history",
+    ],
+}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def serialize_session(row):
+    session = dict(row)
+
+    session["consent"] = bool(session["consent"])
+
+    session["collected_data"] = json.loads(
+        session["collected_data"]
+    )
+
+    if session["clinical_summary"]:
+        session["clinical_summary"] = json.loads(
+            session["clinical_summary"]
+        )
+
+    index = session["question_index"]
+
+    session["next_question"] = (
+        QUESTIONS[session["language"]][index]
+        if session["status"] == "in_progress"
+        and index < len(FIELDS)
+        else None
+    )
+
+    session["missing_fields"] = [
+        field for field in FIELDS
+        if not session["collected_data"].get(field)
+    ]
+
+    session["requires_clarification"] = False
+
+    return session
+
+
+def fetch_session(db, session_id):
+    row = db.execute(
+        "SELECT * FROM intake_sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+
+    if not row:
+        raise HTTPException(
+            status_code=404,
+            detail="Intake session not found.",
+        )
+
+    return serialize_session(row)
+
+
+def get_session(session_id):
+    with get_db() as db:
+        return fetch_session(db, session_id)
+
+
+def start_session(language, consent):
+
+    if not consent:
+        raise HTTPException(
+            status_code=400,
+            detail="Patient consent is required.",
+        )
+
+    if language not in QUESTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported language.",
+        )
+
+    session_id = str(uuid.uuid4())
+
+    collected_data = {
+        field: None for field in FIELDS
+    }
+
+    with get_db() as db:
+        db.execute(
+            """
+            INSERT INTO intake_sessions (
+                session_id,
+                language,
+                consent,
+                status,
+                question_index,
+                collected_data,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                language,
+                int(consent),
+                "in_progress",
+                0,
+                json.dumps(
+                    collected_data,
+                    ensure_ascii=False,
+                ),
+                now(),
+            ),
+        )
+
+        return fetch_session(db, session_id)
+
+
+def generate_summary(language, collected_data):
+
+    patient_summary = ". ".join(
+        f"{LABELS[language][index]}: "
+        f"{collected_data.get(field) or '—'}"
+        for index, field in enumerate(FIELDS)
+    )
+
+    clinical_summary = {
+        **collected_data,
+        "verification_status": "pending",
+    }
+
+    return patient_summary, clinical_summary
+
+
+def submit_response(session_id, response):
+
+    response = response.strip()
+
+    if not response:
+        raise HTTPException(
+            status_code=400,
+            detail="Response cannot be empty.",
+        )
+
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        session = fetch_session(db, session_id)
+
+        if session["status"] != "in_progress":
+            raise HTTPException(
+                status_code=409,
+                detail="Session is not accepting responses.",
+            )
+
+        index = session["question_index"]
+        collected_data = session["collected_data"]
+
+        collected_data[FIELDS[index]] = response
+
+        index += 1
+
+        status = "in_progress"
+        patient_summary = None
+        clinical_summary = None
+
+        if index >= len(FIELDS):
+
+            status = "awaiting_confirmation"
+
+            patient_summary, clinical_summary = generate_summary(
+                session["language"],
+                collected_data,
+            )
+
+        db.execute(
+            """
+            UPDATE intake_sessions
+            SET question_index = ?,
+                collected_data = ?,
+                status = ?,
+                patient_summary = ?,
+                clinical_summary = ?,
+                updated_at = ?
+            WHERE session_id = ?
+            """,
+            (
+                index,
+                json.dumps(
+                    collected_data,
+                    ensure_ascii=False,
+                ),
+                status,
+                patient_summary,
+                json.dumps(
+                    clinical_summary,
+                    ensure_ascii=False,
+                ) if clinical_summary else None,
+                now(),
+                session_id,
+            ),
+        )
+
+        return fetch_session(db, session_id)
+
+
+def confirm_summary(session_id, confirmed):
+
+    if not confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="Patient confirmation is required.",
+        )
+
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        session = fetch_session(db, session_id)
+
+        if session["status"] != "awaiting_confirmation":
+            raise HTTPException(
+                status_code=409,
+                detail="Summary is not ready for confirmation.",
+            )
+
+        db.execute(
+            """
+            UPDATE intake_sessions
+            SET status = ?,
+                completed_at = ?,
+                updated_at = ?
+            WHERE session_id = ?
+            """,
+            (
+                "completed",
+                now(),
+                now(),
+                session_id,
+            ),
+        )
+
+        return fetch_session(db, session_id)
+
+def correct_summary(session_id, field, correction):
+
+    correction = correction.strip()
+
+    if field not in FIELDS or not correction:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid correction.",
+        )
+
+    with get_db() as db:
+
+        db.execute("BEGIN IMMEDIATE")
+
+        session = fetch_session(db, session_id)
+
+        if session["status"] != "awaiting_confirmation":
+            raise HTTPException(
+                status_code=409,
+                detail="Summary cannot be corrected at this stage.",
+            )
+
+        collected_data = session["collected_data"]
+
+        collected_data[field] = correction
+
+        patient_summary, clinical_summary = generate_summary(
+            session["language"],
+            collected_data,
+        )
+
+        db.execute(
+            """
+            UPDATE intake_sessions
+            SET collected_data = ?,
+                patient_summary = ?,
+                clinical_summary = ?,
+                updated_at = ?
+            WHERE session_id = ?
+            """,
+            (
+                json.dumps(
+                    collected_data,
+                    ensure_ascii=False,
+                ),
+                patient_summary,
+                json.dumps(
+                    clinical_summary,
+                    ensure_ascii=False,
+                ),
+                now(),
+                session_id,
+            ),
+        )
+
+        return fetch_session(db, session_id)

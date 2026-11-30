@@ -1,14 +1,15 @@
+let activeUtterance = null;
 
 export function useSpeech() {
   function speak(text, locale = "hi-IN") {
-    if (!("speechSynthesis" in window)) {
+    if (!("speechSynthesis" in window) || !text) {
       return false;
     }
 
-    window.speechSynthesis.cancel();
+    const synth = window.speechSynthesis;
 
     const utterance = new SpeechSynthesisUtterance(text);
-    const voices = window.speechSynthesis.getVoices();
+    const voices = synth.getVoices();
 
     const matchingVoice =
       voices.find((voice) => voice.lang === locale) ||
@@ -24,15 +25,34 @@ export function useSpeech() {
     utterance.rate = 0.85;
     utterance.pitch = 1;
 
-    window.speechSynthesis.speak(utterance);
+    activeUtterance = utterance;
+
+    utterance.onstart = () => {
+      console.log("Speech started");
+    };
+
+    utterance.onend = () => {
+      if (activeUtterance === utterance) {
+        activeUtterance = null;
+      }
+      console.log("Speech completed");
+    };
+
+    utterance.onerror = (event) => {
+      console.error("Speech error:", event.error);
+    };
+
+    synth.resume();
+    synth.speak(utterance);
+
     return true;
   }
 
   function stop() {
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-  }
+  console.trace("Speech cancellation triggered");
+  window.speechSynthesis?.cancel();
+  activeUtterance = null;
+}
 
   return { speak, stop };
 }

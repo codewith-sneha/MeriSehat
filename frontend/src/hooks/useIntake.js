@@ -89,37 +89,40 @@ export function useIntake() {
     });
   }
 
-  // Confirm clinical summary
   async function confirmSummary() {
-    if (!session) return null;
+  if (!session) return null;
 
-    return execute(async () => {
-      const data = await intakeService.confirmSummary({
-        session_id: session.session_id,
-        confirmed: true,
-      });
-
-      setSession(data);
-
-      return data;
+  return execute(async () => {
+    const data = await intakeService.confirmSummary({
+      session_id: session.session_id,
+      confirmed: true,
     });
+
+    setSession(data);
+
+    return data;
+  });
+}
+
+async function correctSummary(field, correction) {
+  if (!session || !field || !correction.trim()) {
+    return null;
   }
 
-  // Future AI-powered voice correction
-  async function correctSummary(correction) {
-    if (!session || !correction.trim()) return null;
-
-    return execute(async () => {
-      const data = await intakeService.correctSummary({
-        session_id: session.session_id,
-        correction: correction.trim(),
-      });
-
-      setSession(data);
-
-      return data;
+  return execute(async () => {
+    const data = await intakeService.correctSummary({
+      session_id: session.session_id,
+      field,
+      correction: correction.trim(),
     });
-  }
+
+    setSession(data);
+
+    return data;
+  });
+}
+
+
 
   // Reset local intake state
   function resetIntake() {
